@@ -1,0 +1,9 @@
+services:
+  sftp:
+    image: atmoz/sftp:alpine
+    command: alice:pass:1001:::shared
+    volumes:
+      - ./tests/fixtures:/home/alice/shared:ro
+    ports:
+      - "2222:22"
+    platform: linux/amd64

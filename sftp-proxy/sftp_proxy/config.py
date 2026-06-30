@@ -1,0 +1,72 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+
+
+class ServerConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 8766
+    ssl_cert: str | None = None
+    ssl_key: str | None = None
+    idle_timeout: int = 300
+    read_timeout: float = 30.0
+    max_file_size: int = 104_857_600
+
+
+class AuthConfig(BaseModel):
+    method: str = "token"
+    tokens: dict[str, str] = Field(default_factory=dict)
+
+
+class SFTPConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 22
+    username_env: str = "SFTP_USER"
+    password_env: str = "SFTP_PASS"
+    key_path: str | None = None
+
+
+class PathsConfig(BaseModel):
+    root: str = "/"
+    allowed: list[str] = Field(default_factory=list)
+    denied: list[str] = Field(default_factory=list)
+
+
+class PermissionConfig(BaseModel):
+    path: str
+    list: bool = False
+    read: bool = False
+    search: bool = False
+
+
+class AuditConfig(BaseModel):
+    backend: str = "sqlite"
+    sqlite_path: str = "/tmp/sftp_proxy_audit.db"
+    retention_days: int = 90
+
+
+class Config(BaseModel):
+    server: ServerConfig = Field(default_factory=ServerConfig)
+    auth: AuthConfig = Field(default_factory=AuthConfig)
+    sftp: SFTPConfig = Field(default_factory=SFTPConfig)
+    paths: PathsConfig = Field(default_factory=PathsConfig)
+    forbidden_filename_keywords: list[str] = Field(
+        default_factory=lambda: ["password", "pwd", "secret", "token", "key"]
+    )
+    permissions: list[PermissionConfig] = Field(default_factory=list)
+    audit: AuditConfig = Field(default_factory=AuditConfig)
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> "Config":
+        with open(path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        return cls.model_validate(data)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Config":
+        return cls.model_validate(data)

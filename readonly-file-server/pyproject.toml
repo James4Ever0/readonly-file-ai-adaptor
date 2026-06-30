@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "readonly-file-server"
+version = "0.1.0"
+description = "WebSocket read-only file server"
+requires-python = ">=3.10"
+dependencies = [
+    "websockets>=16.0",
+    "pydantic>=2.7",
+    "aiosqlite>=0.20.0",
+    "aiofiles>=23.0",
+    "python-magic>=0.4.27",
+    "cryptography>=42.0",
+    "pyyaml>=6.0",
+    "pyjwt>=2.8",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0", "pytest-asyncio>=0.23"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["readonly_server*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

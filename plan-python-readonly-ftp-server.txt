@@ -1,0 +1,307 @@
+# Plan: Custom Python Read-Only File Agent Server
+
+## Goal
+Build a configurable, concurrent, read-only file-access server in Python that exposes functionality over WebSocket (and optionally plain TCP/SFTP). It enforces strict path-level permissions, audits every access by user, and rejects dangerous paths and file types.
+
+## High-level architecture
+
+```
+Client (WebSocket)  <--TLS/WS-->  Python Server  <--config + audit DB-->  Filesystem
+         |                               |
+         +---- JSON commands ------------>+
+         <---- JSON responses/error ------+
+```
+
+Core modules:
+1. `server.py` — WebSocket listener and lifecycle.
+2. `auth.py` — pluggable authentication (token, password, public key).
+3. `policy.py` — path whitelist, forbidden paths, file-type checks, permission matrix.
+4. `filesystem.py` — safe traversal, stat, read, search, recent-files, sorting.
+5. `audit.py` — per-user and global access records, query/sort/reporting.
+6. `crypto.py` — optional AES encryption-at-rest / TLS for WebSocket.
+7. `config.py` — load YAML/JSON configuration.
+8. `models.py` — command/response schemas (Pydantic).
+
+## Technology stack
+- **Concurrency**: `asyncio` + `websockets` library, or `aiohttp` if REST endpoints are also desired.
+- **WebSocket**: `websockets` (mature, asyncio-native).
+- **TLS**: terminate TLS with `ssl.SSLContext` in front of the WebSocket, or put an nginx/traefik reverse proxy in front.
+- **Encryption-at-rest**: use `cryptography` (Fernet for small metadata, AES-GCM for streaming file data if required).
+- **Configuration**: YAML or JSON with validation via Pydantic.
+- **Audit storage**: SQLite for small deployments, PostgreSQL for larger ones. Use `aiosqlite` or `asyncpg`.
+- **File type detection**: `os.stat` for mode + `python-magic` or `mimetypes` for content type.
+
+## Command protocol over WebSocket
+
+Each message is a JSON object:
+```json
+{
+  "id": "uuid",
+  "cmd": "list|stat|read|search|recent|access_log|ping",
+  "path": "/shared/docs",
+  "args": {...},
+  "token": "..."
+}
+```
+
+Response:
+```json
+{
+  "id": "uuid",
+  "ok": true,
+  "data": {...},
+  "error": null
+}
+```
+
+## Feature implementation
+
+### 1. Authentication
+- Support token-based auth sent per request or during a WebSocket handshake (`Sec-WebSocket-Protocol` bearer token).
+- Validate user identity before any command is processed.
+- Allow password, API key, or JWT.
+- Optional: integrate with LDAP, OAuth2, or SSH public keys.
+
+### 2. Path normalization and safety
+- Resolve every path with `os.path.realpath` inside a configured `ROOT` directory.
+- Reject paths that escape `ROOT` or contain `..` segments.
+- Treat all paths as absolute under `ROOT`.
+
+### 3. Forbidden paths and dot folders
+Maintain a configurable deny list:
+- System paths: `/etc/shadow`, `/etc/sudoers`, `/proc`, `/sys`, `/dev`, any block/char/socket file.
+- Dot folders: `.ssh`, `.git`, `.env`, any path component starting with `.`.
+- Filenames containing sensitive keywords when lowercased: `password`, `pwd`, `secret`, `token`, `key`.
+- Apply checks before `stat`, `list`, `read`, or `search`.
+
+### 4. Whitelist strategy
+- Configuration supports `allowed_paths` and `denied_paths`.
+- Each entry can be a glob or exact path.
+- Optional per-user overrides.
+- If a path is not explicitly allowed, deny by default.
+
+### 5. File-type checking
+Use `os.lstat`/`os.stat` and reject anything that is not a regular file or directory:
+- `stat.S_ISREG` → allowed (if path policy permits)
+- `stat.S_ISDIR` → allowed for listing/traversal
+- `S_ISBLK`, `S_ISCHR`, `S_ISFIFO`, `S_ISSOCK`, `S_ISLNK` → deny
+- For symlinks: resolve with `realpath` and re-check; optionally disallow all symlinks.
+
+### 6. Permission matrix by path or type
+Example config:
+```yaml
+permissions:
+  - path: "/shared/public"
+    list: true
+    read: true
+    search: true
+  - path: "/shared/confidential"
+    list: true
+    read: false
+  - type: "directory"
+    list: true
+```
+
+### 7. Commands
+
+#### `list`
+- List directory contents.
+- Return metadata: name, size, mtime, mode, is_dir, mime_type.
+- Support pagination (`offset`, `limit`).
+
+#### `stat`
+- Return metadata for a single path.
+
+#### `read`
+- Stream file content in chunks over the WebSocket, or return base64-encoded blocks.
+- Enforce server-side read timeout per chunk.
+- Enforce max file size per request.
+- Abort if the file type changes mid-read (TOCTOU protection: re-stat and verify inode/size).
+
+#### `search`
+- Find files by name glob or regex under a root path.
+- Respect whitelist/deny list and permissions.
+
+#### `recent`
+- Return most recently modified files globally or under a directory.
+- Filter by extension: `".log"`, `".txt"`.
+- Sort by mtime, atime, or ctime.
+
+#### `sort`
+- Sort directory listing or search results by name, size, mtime, atime.
+- Support ascending/descending.
+
+#### `access_log`
+- Return the calling user's recent access history.
+- Admin role can request global access records.
+- Sort by time, frequency, file size, file attributes.
+
+### 8. Server-side read timeout
+- Set a per-connection `asyncio.wait_for` around each filesystem operation.
+- Set a max idle timeout on the WebSocket connection.
+- Set a max total read time for large files.
+
+### 9. Concurrent support
+- `asyncio` handles many concurrent WebSocket connections.
+- Use thread pool executor for blocking `os.walk` / search operations.
+- Use `aiofiles` for async file reads if available, otherwise executor.
+
+### 10. AES protection
+- **Transport**: always use WSS (WebSocket Secure) with TLS 1.2+.
+- **Data-at-rest**: if required, store files encrypted with AES-256-GCM and decrypt on `read`.
+- Key management: use a KMS or environment-provided key; never hard-code.
+- Metadata (file names, sizes) may remain unencrypted unless the threat model requires otherwise.
+
+### 11. Audit / access records
+For every command that touches the filesystem, record:
+- username
+- source IP
+- command
+- requested path
+- resolved real path
+- timestamp
+- file size (if applicable)
+- success/failure and reason
+
+Store in SQLite/PostgreSQL. Provide query API:
+- per-user history
+- global history (admin)
+- sort by time, frequency, file size, file attributes
+- filter by path prefix, date range, command type
+
+### 12. Configuration file
+```yaml
+server:
+  host: "0.0.0.0"
+  port: 8443
+  ssl_cert: "/etc/readonly-server/server.crt"
+  ssl_key: "/etc/readonly-server/server.key"
+  idle_timeout: 300
+  read_timeout: 30
+  max_file_size: 104857600  # 100 MB
+
+auth:
+  method: "token"  # token | jwt | ldap
+  token_file: "/etc/readonly-server/tokens.yml"
+
+paths:
+  root: "/srv/readonly"
+  allowed:
+    - "/shared/**"
+    - "/public/**"
+  denied:
+    - "/shared/private"
+    - "**/.git"
+    - "**/.ssh"
+    - "**/etc/shadow"
+    - "**/etc/sudoers"
+
+forbidden_filename_keywords:
+  - "password"
+  - "pwd"
+  - "secret"
+  - "token"
+
+permissions:
+  - path: "/shared/public"
+    list: true
+    read: true
+    search: true
+  - path: "/shared/limited"
+    list: true
+    read: false
+
+audit:
+  backend: "sqlite"  # sqlite | postgres
+  sqlite_path: "/var/lib/readonly-server/audit.db"
+  retention_days: 90
+```
+
+## Implementation outline
+
+```python
+# server.py
+import asyncio, websockets, json, ssl
+from auth import authenticate
+from policy import PathPolicy
+from filesystem import FileSystem
+from audit import AuditLogger
+from config import load_config
+
+class ReadOnlyServer:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.policy = PathPolicy(cfg)
+        self.fs = FileSystem(cfg, self.policy)
+        self.audit = AuditLogger(cfg)
+
+    async def handler(self, websocket, path):
+        user = await authenticate(websocket, self.cfg)
+        async for message in websocket:
+            try:
+                req = json.loads(message)
+                await self.dispatch(websocket, user, req)
+            except Exception as e:
+                await websocket.send(json.dumps({"ok": False, "error": str(e)}))
+
+    async def dispatch(self, ws, user, req):
+        cmd = req.get("cmd")
+        path = req.get("path", "")
+        await self.audit.log(user, cmd, path)
+        if cmd == "list":
+            result = await self.fs.list_dir(user, path, req.get("args", {}))
+        elif cmd == "read":
+            result = await self.fs.read_file(user, path, ws, req.get("args", {}))
+        elif cmd == "search":
+            result = await self.fs.search(user, path, req.get("args", {}))
+        elif cmd == "recent":
+            result = await self.fs.recent(user, path, req.get("args", {}))
+        elif cmd == "access_log":
+            result = await self.audit.query(user, req.get("args", {}))
+        else:
+            raise ValueError("unknown command")
+        await ws.send(json.dumps({"id": req.get("id"), "ok": True, "data": result}))
+
+if __name__ == "__main__":
+    cfg = load_config("config.yml")
+    srv = ReadOnlyServer(cfg)
+    ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ssl_ctx.load_cert_chain(cfg.server.ssl_cert, cfg.server.ssl_key)
+    start_server = websockets.serve(srv.handler, cfg.server.host, cfg.server.port, ssl=ssl_ctx)
+    asyncio.get_event_loop().run_until_complete(start_server)
+    asyncio.get_event_loop().run_forever()
+```
+
+## Security checklist
+- [ ] All paths resolved under configured `ROOT`.
+- [ ] Dot-folder and forbidden-keyword checks applied.
+- [ ] Non-regular files (devices, sockets, FIFOs) rejected.
+- [ ] Symlinks resolved and re-verified.
+- [ ] Read operations time-bounded.
+- [ ] File size limits enforced.
+- [ ] TLS/WSS mandatory.
+- [ ] Authentication before any command.
+- [ ] Per-path permission matrix enforced.
+- [ ] Audit log immutable/append-only where possible.
+- [ ] No write operations implemented; if added later, require explicit `write: true` config and extra review.
+
+## Pros and cons of the custom Python approach
+
+### Pros
+- Full control over the protocol, permissions, audit format, and WebSocket integration.
+- Can implement exactly the requested features (recent files, search, sort, access analytics) natively.
+- Easy to embed into a larger Python application or AI agent framework.
+- Can enforce per-read authorization and complex policies.
+
+### Cons
+- Custom code means custom security responsibility.
+- Must avoid inventing crypto; rely on TLS and well-reviewed libraries (`cryptography`).
+- Requires ongoing maintenance and security review.
+- Performance for huge directories may lag behind mature servers; mitigate with caching and pagination.
+
+## Suggested milestones
+1. **MVP**: WebSocket server, token auth, `list`, `stat`, `read`, path whitelist, forbidden paths, audit log to SQLite.
+2. **Policy**: per-path permissions, file-type checks, dot-folder denial, sensitive filename filter.
+3. **Search/recent**: glob search, recent files by directory/extension, sorting by size/time.
+4. **Analytics**: global access record view, sort by frequency/filesize/attributes.
+5. **Hardening**: TLS, timeouts, rate limiting, PostgreSQL audit backend, comprehensive tests.

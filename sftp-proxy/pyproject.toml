@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sftp-proxy"
+version = "0.1.0"
+description = "WebSocket-to-SFTP read-only proxy"
+requires-python = ">=3.10"
+dependencies = [
+    "websockets>=16.0",
+    "pydantic>=2.7",
+    "aiosqlite>=0.20.0",
+    "paramiko>=3.4",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0", "pytest-asyncio>=0.23"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sftp_proxy*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

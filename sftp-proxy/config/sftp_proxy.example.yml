@@ -1,0 +1,50 @@
+server:
+  host: "127.0.0.1"
+  port: 8766
+  ssl_cert: null
+  ssl_key: null
+  idle_timeout: 300
+  read_timeout: 30
+  max_file_size: 104857600  # 100 MB
+
+auth:
+  method: "token"
+  tokens:
+    alice: "alice-token-123"
+
+sftp:
+  host: "127.0.0.1"
+  port: 22
+  username_env: "SFTP_USER"
+  password_env: "SFTP_PASS"
+  # Or use a private key file:
+  # key_path: "/path/to/key"
+
+paths:
+  root: "/"
+  allowed:
+    - "/shared/**"
+    - "/public/**"
+  denied:
+    - "**/.git"
+    - "**/.ssh"
+    - "**/etc/shadow"
+    - "**/etc/sudoers"
+
+forbidden_filename_keywords:
+  - "password"
+  - "pwd"
+  - "secret"
+  - "token"
+  - "key"
+
+permissions:
+  - path: "/shared/public"
+    list: true
+    read: true
+    search: true
+
+audit:
+  backend: "sqlite"
+  sqlite_path: "/tmp/sftp_proxy_audit.db"
+  retention_days: 90

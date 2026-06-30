@@ -1,0 +1,54 @@
+server:
+  host: "127.0.0.1"
+  port: 8765
+  ssl_cert: null
+  ssl_key: null
+  idle_timeout: 300
+  read_timeout: 30
+  max_file_size: 104857600  # 100 MB
+  read_chunk_size: 65536
+
+auth:
+  method: "token"  # token | jwt
+  tokens:
+    alice: "alice-token-123"
+    bob: "bob-token-456"
+  jwt_secret: null
+
+paths:
+  root: "/srv/readonly"
+  allowed:
+    - "/shared/**"
+    - "/public/**"
+  denied:
+    - "/shared/private"
+    - "**/.git"
+    - "**/.ssh"
+    - "**/etc/shadow"
+    - "**/etc/sudoers"
+
+forbidden_filename_keywords:
+  - "password"
+  - "pwd"
+  - "secret"
+  - "token"
+  - "key"
+
+permissions:
+  - path: "/shared/public"
+    list: true
+    read: true
+    search: true
+  - path: "/shared/limited"
+    list: true
+    read: false
+    search: false
+
+audit:
+  backend: "sqlite"  # sqlite | postgres
+  sqlite_path: "/tmp/readonly_server_audit.db"
+  retention_days: 90
+
+crypto:
+  enabled: false
+  aes_key_env: "READONLY_SERVER_AES_KEY"

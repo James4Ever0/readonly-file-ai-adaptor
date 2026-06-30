@@ -1,0 +1,137 @@
+# Plan: Read-Only Remote File Access Using Existing FTP/SSH Tools
+
+## Goal
+Provide a read-only, audited, path-restricted remote file access service. The prompt mentions FTP, but SSH/SFTP is a stronger candidate for this use case because it is secure by default, authentication-rich, and natively supports everything required without inventing a new protocol.
+
+## Recommended Existing Tool: SFTP/SSH (not plain FTP)
+
+### Why SFTP over FTP/FTPS
+- Transport security is built-in (SSH encryption), no need to bolt on TLS/FTPS.
+- Authentication is flexible: password, pubkey, keyboard-interactive, PAM, 2FA.
+- Every session is associated with a real OS or virtual user, simplifying per-user audit logs.
+- SFTP supports directory listing, recursive traversal, stat (file size, mtime, mode), and read operations natively.
+- Chroot jails and `ForceCommand internal-sftp` make read-only, path-locked access easy.
+
+### Reference implementation with OpenSSH
+1. Create a service account group, e.g. `sftponly`.
+2. Configure `/etc/ssh/sshd_config`:
+   ```
+   Match Group sftponly
+       ForceCommand internal-sftp
+       ChrootDirectory /srv/readonly/%u
+       AllowTcpForwarding no
+       X11Forwarding no
+       PermitTunnel no
+   ```
+3. Make the chroot directory owned by root and not writable by the user.
+4. Bind-mount the directories you want to expose read-only into the chroot:
+   ```
+   mount --bind /data/shared /srv/readonly/alice/shared
+   mount -o remount,ro,bind /srv/readonly/alice/shared
+   ```
+   This satisfies the requirement of path-level read-only access at the kernel level.
+5. Use public-key authentication and maintain keys in `/srv/readonly/%u/.ssh/authorized_keys` if you want per-user key management inside the chroot.
+
+## If FTP is mandatory
+
+### Candidate servers
+- **vsftpd**: lightweight, widely used, supports virtual users, SSL/TLS, chroot, per-user configs.
+- **ProFTPD**: very configurable, supports virtual users, per-directory `<Limit>` ACLs, TLS, SQL/LDAP backends.
+- **Pure-FTPd**: simple, supports virtual users, TLS, quotas, and bandwidth limits.
+
+### Read-only configuration strategy
+1. Run the FTP daemon under a dedicated user with minimal privileges.
+2. Use `chroot` to lock each user into their home directory.
+3. Export files via a read-only bind mount or filesystem snapshot (e.g. overlayfs, squashfs, ZFS snapshot).
+4. Disable write commands in the FTP server config:
+   - In vsftpd: `write_enable=NO`, `download_enable=YES`.
+   - In ProFTPD: wrap write commands in `<Limit WRITE>` deny rules.
+5. Use TLS (`ssl_enable=YES` in vsftpd, `TLSEngine on` in ProFTPD) for transport protection.
+
+### AES protection
+- For transport: use FTPS or SFTP. Do not implement custom AES over a raw socket; it is error-prone.
+- For data-at-rest: if files must be encrypted on disk, store them in an encrypted filesystem (LUKS, eCryptfs, gocryptfs, encfs) and mount it read-only for the FTP user.
+
+## Feature-by-feature mapping with existing tools
+
+| Requirement | Existing-tool approach |
+|-------------|------------------------|
+| Read-only access | read-only bind mount + server config disabling writes |
+| Concurrent support | handled natively by OpenSSH/vsftpd/ProFTPD |
+| WebSocket connection | **Not native**. Options:<br>1. Use a WebSocket-to-SFTP bridge (e.g. a small Python/Node proxy using `paramiko` or `ssh2`).<br>2. Expose the existing server directly and have clients connect over SFTP/FTPS instead. |
+| Server-side read timeout | OpenSSH: `ClientAliveInterval`, `LoginGraceTime`; vsftpd: `idle_session_timeout`, `data_connection_timeout`; ProFTPD: `TimeoutIdle`, `TimeoutNoTransfer` |
+| Permission check by path/type | Use filesystem POSIX ACLs or the FTP server's per-directory ACLs. Use `file`/`stat` on client side, or a server-side wrapper that rejects non-regular files. |
+| Directory listing, traversal, file size | Native SFTP/FTP commands (`ls`, `readdir`, `stat`, `SIZE`) |
+| Most recent files | Client can run `find` over SFTP or the server can expose a snapshot/scan endpoint. Not native to FTP. |
+| Sort by file size / name | Client-side after listing, or a pre-generated index. |
+| Search by name | Use `find`/`grep` via SSH if allowed, or pre-index files. |
+| Permission config by path/type | ProFTPD `<Limit>` blocks; POSIX ACLs; read-only bind mounts |
+| Auth on read event | SFTP/FTPS authenticate at session start, not per-read. For per-read authorization you need a custom gateway/proxy. |
+| Check file type (no device/socket access) | Restrict with chroot + permissions; optionally add a FUSE/sftp-server wrapper that calls `stat` and rejects non-regular files. |
+| Forbidden paths (/etc/shadow, /etc/sudoers) | Chroot jail inherently blocks access to host paths. Maintain an explicit deny list as a second defense. |
+| Configurable server | All servers use config files. Ansible/Puppet/Chef can templatize deployments. |
+| Per-user access records | OpenSSH logs to syslog/auth.log. vsftpd/ProFTPD have `xferlog` and custom logging. Add auditd for kernel-level file access events. |
+| Global access record view, sortable | Ship logs to ELK/Loki/Splunk. Query by user, path, time, frequency. |
+| Dot-folder restrictions (.ssh, .git) | POSIX: use ACLs or bind-mount a filtered view. FTP servers: deny via glob/regex if supported. |
+| Whitelist strategy | Provide only whitelisted bind mounts in the chroot; everything else is invisible. |
+
+## Audit / access-record implementation
+1. Enable verbose logging in the server (OpenSSH `LogLevel VERBOSE`, vsftpd `log_ftp_protocol=YES`, ProFTPD `SystemLog`/`ExtendedLog`).
+2. Use `auditd` with rules such as:
+   ```
+   -w /srv/readonly/ -p r -k readonly-access
+   ```
+3. Forward logs to a centralized system where you can query by:
+   - username
+   - source IP
+   - absolute path
+   - timestamp range
+   - file size
+   - access frequency
+4. Build a small read-only dashboard/CLI that queries the log store and produces sorted reports.
+
+## Forbidden-path and dot-folder policy
+- Hard chroot means the user cannot see `/etc` at all.
+- Maintain a server-side deny list for paths that may appear inside the chroot:
+  - `/etc/shadow`, `/etc/sudoers`
+  - `.ssh/`, `.git/`, any path matching `^\.`
+  - files whose lowercased name contains `pwd`, `password`, `secret`
+- Enforce at two layers: mount layer (do not expose them) and application layer (reject request if seen).
+
+## Simple SSH client
+A minimal read-only SFTP client in Python using `paramiko`:
+
+```python
+import paramiko
+transport = paramiko.Transport(("host", 22))
+transport.connect(username="alice", password="...")  # or pkey
+sftp = paramiko.SFTPClient.from_transport(transport)
+for entry in sftp.listdir_attr("/shared"):
+    print(entry.filename, entry.st_size)
+```
+
+For a command-line read-only wrapper, use `sftp -r user@host` or `rsync --list-only` over SSH.
+
+## Pros and cons of the existing-tools approach
+
+### Pros
+- Battle-tested, audited code (OpenSSH, vsftpd, ProFTPD).
+- Strong security model (chroot, kernel permissions, TLS/SSH).
+- Logging and monitoring ecosystem already exists.
+- No custom crypto or protocol design.
+
+### Cons
+- WebSocket is not native; requires a gateway/proxy if WebSocket is a hard requirement.
+- Per-read authorization and advanced path policies require a proxy/wrapper layer.
+- Sorting/searching/access analytics are not built into the protocol; need client-side or log-analysis tooling.
+- Less flexible than a custom server if the client wants a JSON/REST-like API over WebSocket.
+
+## Recommended architecture
+```
+User client  -->  (optional WebSocket/SFTP proxy)  -->  SFTP/SSH server
+                        |                                  |
+                        |                          chroot + ro bind mounts
+                        |                                  |
+                        +----> audit log store <-----------+
+```
+If WebSocket is required, the proxy is a small Python/Go service that speaks WebSocket to the client and SFTP to the back end, applying path policies and logging before forwarding.

@@ -1,0 +1,24 @@
+
+
+use read only remote ftp agent for reading files (can we configure existing ftp server to serve content read only?)
+
+Create or find file read agent server in golang with concurrent support, websocket connection, with aes protection, read timeout from server side, permission check,  dir listing, traversal, file size, get most recent files, most recent files of given directory given file extension type, sort by file size, search by name, permission config by path or type (like can list file but not read file), auth on read event and so on
+
+check the file type first, on unix system some paths are not plain file object but device or domain sockets.
+
+exclude common forbidden paths like /etc/shadow or /etc/sudoers
+
+make the server configurable.
+
+have a record over most recently accessed path through the ftp service, make this record associated with user name, can provide a global access record view across all accounts, sort by time, frequency or filesize, or file attributes or else.
+
+Compare with ssh? How about a simple ssh client
+
+Forbid agent access to dot folders, forbit .ssh .git folder access, forbid file has pwd password in filename converted to lower case, also create white list based strategy
+
+write a plan based on:
+
+- existing tools
+- newly created tool using python
+
+write to plan-existing-ftp-tools.txt, plan-python-readonly-ftp-server.txt
